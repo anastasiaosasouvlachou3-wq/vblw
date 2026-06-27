@@ -1,20 +1,36 @@
+"""
+╔══════════════════════════════════════════════════════════════════════════════╗
+║                                                                              ║
+║                   VIRTUAL BASKETBALL LEAGUE (VBL) BOT v2.0                   ║
+║                                                                              ║
+║                    🏀 PROFESSIONAL DISCORD BOT SYSTEM 🏀                     ║
+║                                                                              ║
+║  Features: Schedule Management | Advanced Analytics | Playoff System        ║
+║            Award System | Injury Tracking | Trade Records | Live Stats      ║
+║            Real-time Standings | Auto-Updates | Professional UI             ║
+║                                                                              ║
+╚══════════════════════════════════════════════════════════════════════════════╝
+"""
+
 import discord
-from discord import app_commands
-from discord.ext import commands
+from discord import app_commands, Embed, Color
+from discord.ext import commands, tasks
 from datetime import datetime, timedelta
 import random
 import json
 import os
 import re
 import uuid
-from typing import Optional, Tuple, Dict, List
+from typing import Optional, Tuple, Dict, List, Set
 from enum import Enum
-from dataclasses import dataclass
-from statistics import mean, median, stdev
+from dataclasses import dataclass, field, asdict
+from statistics import mean, stdev
+import asyncio
 
-# Seed data — only used to populate state["teams"] the very first time the bot
-# runs (no vbl_state.json on disk yet). After that, /vbl addteam and
-# /vbl removeteam are the source of truth and this dict is never read again.
+# ═══════════════════════════════════════════════════════════════════════════
+# ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  CONSTANTS  ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+# ═══════════════════════════════════════════════════════════════════════════
+
 SEED_TEAMS = {
     "1513193315854717090": {"name": "Detroit Pistons", "emoji_name": "579021pistons", "conference": "EAST"},
     "1515530946617806909": {"name": "Atlanta Hawks", "emoji_name": "hawks", "conference": "EAST"},
@@ -53,23 +69,37 @@ EMBED_COLOR_ERROR = 0xE74C3C
 EMBED_COLOR_INFO = 0x3498DB
 EMBED_COLOR_PLAYOFF = 0xFFD700
 EMBED_COLOR_INJURY = 0xFF6B6B
+EMBED_COLOR_TRADE = 0x9966FF
+EMBED_COLOR_AWARD = 0xFFB347
 
 STATE_FILE = os.path.join(os.path.dirname(__file__), "vbl_state.json")
 
-# Award types
-class AwardType(Enum):
-    MVP = "MVP"
-    DPOY = "Defensive Player of the Year"
-    MIP = "Most Improved Player"
-    ROTY = "Rookie of the Year"
+LEGACY_ABBREVIATIONS = {
+    "det": "1513193315854717090", "pistons": "1513193315854717090",
+    "atl": "1515530946617806909", "hawks": "1515530946617806909",
+    "bos": "1515513342179934288", "celtics": "1515513342179934288", "celts": "1515513342179934288",
+    "orl": "1515736812570542314", "magic": "1515736812570542314",
+    "phi": "1513358001346576444", "sixers": "1513358001346576444", "76ers": "1513358001346576444",
+    "ind": "1506787095535026376", "pacers": "1506787095535026376",
+    "nyk": "1508158935046291478", "knicks": "1508158935046291478",
+    "mem": "1514062534469095524", "grizzlies": "1514062534469095524", "grizz": "1514062534469095524",
+    "chi": "1506784850470764674", "bulls": "1506784850470764674",
+    "mia": "1515569737508061204", "heat": "1515569737508061204",
+    "den": "1506784403538317452", "nuggets": "1506784403538317452", "nugs": "1506784403538317452",
+    "hou": "1513360343018246274", "rockets": "1513360343018246274",
+    "por": "1516213852013068369", "blazers": "1516213852013068369", "trailblazers": "1516213852013068369",
+    "gsw": "1508157565559771248", "warriors": "1508157565559771248", "dubs": "1508157565559771248",
+    "sas": "1506784605037002803", "spurs": "1506784605037002803",
+    "utah": "1518073332552044845", "jazz": "1518073332552044845",
+    "okc": "1506784220968910958", "thunder": "1506784220968910958",
+    "cle": "1515512329415037128", "cavs": "1515512329415037128", "cavaliers": "1515512329415037128",
+    "bkn": "1506786320100622356", "nets": "1506786320100622356",
+    "dal": "1506796042107097239", "mavs": "1506796042107097239", "mavericks": "1506796042107097239",
+}
 
-# Playoff types
-class PlayoffFormat(Enum):
-    SINGLE_ELIM = "Single Elimination"
-    BEST_OF_3 = "Best of 3"
-    BEST_OF_5 = "Best of 5"
-    BEST_OF_7 = "Best of 7"
-
+# ═══════════════════════════════════════════════════════════════════════════
+# ░░░░░░░░░░░░░░░░░░░░░░░░░░░░  UTILITY FUNCTIONS  ░░░░░░░░░░░░░░░░░░░░░░░░
+# ═══════════════════════════════════════════════════════════════════════════
 
 def default_record() -> dict:
     return {
@@ -82,16 +112,13 @@ def default_record() -> dict:
         "home_away": {"home_wins": 0, "home_losses": 0, "away_wins": 0, "away_losses": 0},
     }
 
-
 def default_team_data() -> dict:
     return {
         "injuries": [],
         "trades": [],
         "awards": [],
         "playoff_seed": None,
-        "playoff_stats": {},
     }
-
 
 def load_state() -> dict:
     if not os.path.exists(STATE_FILE):
@@ -117,17 +144,17 @@ def load_state() -> dict:
 
     if "standings" not in state:
         state["standings"] = {team_id: default_record() for team_id in state["teams"]}
-    
+
     for team_id in state["teams"]:
         state["standings"].setdefault(team_id, default_record())
         state["standings"][team_id].setdefault("head_to_head", {})
         state["standings"][team_id].setdefault("streaks", {"current": 0, "max_win": 0, "max_loss": 0})
         state["standings"][team_id].setdefault("home_away", {"home_wins": 0, "home_losses": 0, "away_wins": 0, "away_losses": 0})
-    
+
     state.setdefault("team_data", {team_id: default_team_data() for team_id in state["teams"]})
     for team_id in state["teams"]:
         state["team_data"].setdefault(team_id, default_team_data())
-    
+
     state.setdefault("standings_message_id", None)
     state.setdefault("schedule_history", [])
     state.setdefault("results_message_ids", {})
@@ -141,25 +168,20 @@ def load_state() -> dict:
 
     return state
 
-
 def save_state(state: dict) -> None:
     with open(STATE_FILE, "w") as f:
         json.dump(state, f, indent=2)
-
 
 def team_name(state: dict, team_id: str) -> str:
     team = state["teams"].get(team_id)
     return team["name"] if team else f"Unknown Team ({team_id})"
 
-
 def team_conference(state: dict, team_id: str) -> str | None:
     team = state["teams"].get(team_id)
     return team["conference"] if team else None
 
-
 def conference_pool(state: dict, conference: str) -> set[str]:
     return {tid for tid, info in state["teams"].items() if info.get("conference") == conference}
-
 
 def matchup_conference_tag(state: dict, team_a: str, team_b: str) -> str:
     conf_a = team_conference(state, team_a)
@@ -172,7 +194,6 @@ def matchup_conference_tag(state: dict, team_a: str, team_b: str) -> str:
         return conf_a
     return "EAST vs WEST" if {conf_a, conf_b} & {"EAST", "WEST"} else "CROSS"
 
-
 def get_team_emoji(guild: discord.Guild, state: dict, team_id: str) -> str:
     team = state["teams"].get(team_id)
     emoji_name = team.get("emoji_name") if team else None
@@ -183,36 +204,9 @@ def get_team_emoji(guild: discord.Guild, state: dict, team_id: str) -> str:
             return str(emoji)
     return "⚪"
 
-
 def slugify_team_id(name: str) -> str:
-    """Generates a stable, readable team_id from a team name, e.g. 'Las Vegas Aces' -> 'las-vegas-aces'."""
     slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
     return slug or uuid.uuid4().hex[:12]
-
-
-LEGACY_ABBREVIATIONS = {
-    "det": "1513193315854717090", "pistons": "1513193315854717090",
-    "atl": "1515530946617806909", "hawks": "1515530946617806909",
-    "bos": "1515513342179934288", "celtics": "1515513342179934288", "celts": "1515513342179934288",
-    "orl": "1515736812570542314", "magic": "1515736812570542314",
-    "phi": "1513358001346576444", "sixers": "1513358001346576444", "76ers": "1513358001346576444",
-    "ind": "1506787095535026376", "pacers": "1506787095535026376",
-    "nyk": "1508158935046291478", "knicks": "1508158935046291478",
-    "mem": "1514062534469095524", "grizzlies": "1514062534469095524", "grizz": "1514062534469095524",
-    "chi": "1506784850470764674", "bulls": "1506784850470764674",
-    "mia": "1515569737508061204", "heat": "1515569737508061204",
-    "den": "1506784403538317452", "nuggets": "1506784403538317452", "nugs": "1506784403538317452",
-    "hou": "1513360343018246274", "rockets": "1513360343018246274",
-    "por": "1516213852013068369", "blazers": "1516213852013068369", "trailblazers": "1516213852013068369",
-    "gsw": "1508157565559771248", "warriors": "1508157565559771248", "dubs": "1508157565559771248",
-    "sas": "1506784605037002803", "spurs": "1506784605037002803",
-    "utah": "1518073332552044845", "jazz": "1518073332552044845",
-    "okc": "1506784220968910958", "thunder": "1506784220968910958",
-    "cle": "1515512329415037128", "cavs": "1515512329415037128", "cavaliers": "1515512329415037128",
-    "bkn": "1506786320100622356", "nets": "1506786320100622356",
-    "dal": "1506796042107097239", "mavs": "1506796042107097239", "mavericks": "1506796042107097239",
-}
-
 
 def find_team_id_by_name(state: dict, name: str) -> str | None:
     normalized = name.strip().lower()
@@ -233,12 +227,10 @@ def find_team_id_by_name(state: dict, name: str) -> str | None:
             return team_id
     return None
 
-
 def generate_matchups(team_ids: list[str]) -> list[tuple[str, str]]:
     pool = team_ids.copy()
     random.shuffle(pool)
     return [(pool[i], pool[i + 1]) for i in range(0, len(pool) - 1, 2)]
-
 
 def win_pct(record: dict) -> float:
     games = record["wins"] + record["losses"]
@@ -246,9 +238,7 @@ def win_pct(record: dict) -> float:
         return 0.0
     return record["wins"] / games
 
-
 def parse_score(score: str) -> tuple[int, int] | None:
-    """Parses 'winner-loser' style scores like '102-98' into (higher, lower) ints. Returns None if unparseable."""
     cleaned = score.strip().replace(" ", "")
     for sep in ("-", ":", "/"):
         if sep in cleaned:
@@ -261,9 +251,7 @@ def parse_score(score: str) -> tuple[int, int] | None:
                     continue
     return None
 
-
 def update_streak(record: dict, is_win: bool) -> None:
-    """Updates win/loss streaks."""
     if is_win:
         if record["streaks"]["current"] >= 0:
             record["streaks"]["current"] += 1
@@ -277,25 +265,14 @@ def update_streak(record: dict, is_win: bool) -> None:
             record["streaks"]["current"] = -1
         record["streaks"]["max_loss"] = max(record["streaks"]["max_loss"], abs(record["streaks"]["current"]))
 
-
-def record_result(
-    state: dict,
-    winner_id: str,
-    loser_id: str,
-    winner_points: int = None,
-    loser_points: int = None,
-    is_home: bool = True,
-) -> None:
-    """Records a game result with advanced stats."""
+def record_result(state: dict, winner_id: str, loser_id: str, winner_points: int = None, loser_points: int = None, is_home: bool = True) -> None:
     standings = state["standings"]
     standings[winner_id]["wins"] += 1
     standings[loser_id]["losses"] += 1
 
-    # Update streaks
     update_streak(standings[winner_id], True)
     update_streak(standings[loser_id], False)
 
-    # Update home/away records
     if is_home:
         standings[winner_id]["home_away"]["home_wins"] += 1
         standings[loser_id]["home_away"]["away_losses"] += 1
@@ -314,7 +291,6 @@ def record_result(
     h2h_w[loser_id] = h2h_w.get(loser_id, 0) + 1
     h2h_l[winner_id] = h2h_l.get(winner_id, 0) - 1
 
-    # Add to result history
     state["result_history"].append({
         "week": state["current_week"],
         "timestamp": datetime.utcnow().isoformat(),
@@ -324,9 +300,7 @@ def record_result(
         "loser_points": loser_points,
     })
 
-
 def undo_result(state: dict, result_entry: dict) -> bool:
-    """Removes a recorded result and updates standings."""
     winner_id = result_entry["winner"]
     loser_id = result_entry["loser"]
     winner_points = result_entry.get("winner_points")
@@ -352,7 +326,6 @@ def undo_result(state: dict, result_entry: dict) -> bool:
 
     return True
 
-
 def reset_standings(state: dict) -> None:
     state["standings"] = {team_id: default_record() for team_id in state["teams"]}
     for week_entry in state["schedule_history"]:
@@ -360,27 +333,16 @@ def reset_standings(state: dict) -> None:
     state["standings_message_id"] = None
     state["results_message_ids"] = {}
 
-
 def sort_key(team_id: str, state: dict):
     record = state["standings"][team_id]
     return (-win_pct(record), record["losses"], team_name(state, team_id))
 
-
 def head_to_head_record(team_a: str, team_b: str, state: dict) -> tuple[int, int]:
-    """Returns (team_a_wins, team_b_wins) in the season series between the two."""
     a_wins_vs_b = max(state["standings"][team_a]["head_to_head"].get(team_b, 0), 0)
     b_wins_vs_a = max(state["standings"][team_b]["head_to_head"].get(team_a, 0), 0)
     return a_wins_vs_b, b_wins_vs_a
 
-
 def break_tie(team_a: str, team_b: str, state: dict) -> int:
-    """
-    NBA tiebreak ladder, two-team version:
-    1. Head-to-head season series (decided series wins it)
-    2. Fewest losses
-    3. Alphabetical (stable fallback)
-    Returns -1 if team_a ranks above team_b, 1 if below, 0 if still tied.
-    """
     a_wins, b_wins = head_to_head_record(team_a, team_b, state)
     if a_wins != b_wins:
         return -1 if a_wins > b_wins else 1
@@ -391,7 +353,6 @@ def break_tie(team_a: str, team_b: str, state: dict) -> int:
         return -1 if a_losses < b_losses else 1
 
     return -1 if team_name(state, team_a) < team_name(state, team_b) else 1
-
 
 def ranked_team_ids(state: dict, pool: set[str]) -> list[str]:
     teams = list(pool)
@@ -418,26 +379,23 @@ def ranked_team_ids(state: dict, pool: set[str]) -> list[str]:
 
     return final
 
-
 def games_behind(leader_record: dict, team_record: dict) -> float:
     return ((leader_record["wins"] - team_record["wins"]) + (team_record["losses"] - leader_record["losses"])) / 2
-
 
 def point_diff(record: dict) -> int:
     return record["points_for"] - record["points_against"]
 
-
 def ppg(record: dict) -> float:
-    """Points per game."""
     games = record["wins"] + record["losses"]
     return record["points_for"] / games if games > 0 else 0.0
 
-
 def ppg_allowed(record: dict) -> float:
-    """Points allowed per game."""
     games = record["wins"] + record["losses"]
     return record["points_against"] / games if games > 0 else 0.0
 
+# ═══════════════════════════════════════════════════════════════════════════
+# ░░░░░░░░░░░░░░░░░░░░░░░░░░░░  EMBED BUILDERS  ░░░░░░░░░░░░░░░░░░░░░░░░░░░
+# ═══════════════════════════════════════════════════════════════════════════
 
 def build_week_results_embed(guild: discord.Guild, state: dict, week_entry: dict) -> discord.Embed:
     week = week_entry["week"]
@@ -472,7 +430,6 @@ def build_week_results_embed(guild: discord.Guild, state: dict, week_entry: dict
     embed.set_footer(text=f"Virtual Basketball League  ·  {len(results)} game(s) played this week")
     embed.timestamp = datetime.utcnow()
     return embed
-
 
 def build_standings_embed(guild: discord.Guild, state: dict) -> discord.Embed:
     embed = discord.Embed(
@@ -510,10 +467,9 @@ def build_standings_embed(guild: discord.Guild, state: dict) -> discord.Embed:
         embed.add_field(name=f"🏀  {label}", value="\n".join(lines), inline=False)
 
     total_games = sum(r["wins"] for r in state["standings"].values())
-    embed.set_footer(text=f"Virtual Basketball League  ·  {total_games} games played  ·  Week {state['current_week']}  ·  GB = games behind, PD = point differential, PPG = points per game")
+    embed.set_footer(text=f"Virtual Basketball League  ·  {total_games} games played  ·  Week {state['current_week']}")
     embed.timestamp = datetime.utcnow()
     return embed
-
 
 def build_schedule_embed(guild: discord.Guild, state: dict, matchups: list[tuple[str, str]], deadline: str, week: int) -> discord.Embed:
     embed = discord.Embed(
@@ -553,12 +509,10 @@ def build_schedule_embed(guild: discord.Guild, state: dict, matchups: list[tuple
     embed.timestamp = datetime.utcnow()
     return embed
 
-
 def build_team_stats_embed(guild: discord.Guild, state: dict, team_id: str) -> discord.Embed:
-    """Advanced team statistics embed."""
     record = state["standings"][team_id]
     emoji = get_team_emoji(guild, state, team_id)
-    
+
     embed = discord.Embed(
         title=f"{emoji} {team_name(state, team_id)} - Advanced Stats",
         color=EMBED_COLOR_INFO,
@@ -569,7 +523,6 @@ def build_team_stats_embed(guild: discord.Guild, state: dict, team_id: str) -> d
         embed.description = "No games played yet."
         return embed
 
-    # Basic record
     pct = win_pct(record)
     embed.add_field(
         name="📊  Record",
@@ -577,7 +530,6 @@ def build_team_stats_embed(guild: discord.Guild, state: dict, team_id: str) -> d
         inline=False,
     )
 
-    # Point stats
     ppg_val = ppg(record)
     ppg_a = ppg_allowed(record)
     pd = point_diff(record)
@@ -588,7 +540,6 @@ def build_team_stats_embed(guild: discord.Guild, state: dict, team_id: str) -> d
         inline=False,
     )
 
-    # Streaks
     streaks = record["streaks"]
     streak_text = ""
     if streaks["current"] > 0:
@@ -604,7 +555,6 @@ def build_team_stats_embed(guild: discord.Guild, state: dict, team_id: str) -> d
         inline=False,
     )
 
-    # Home/Away
     home_games = record["home_away"]["home_wins"] + record["home_away"]["home_losses"]
     away_games = record["home_away"]["away_wins"] + record["home_away"]["away_losses"]
     home_pct = record["home_away"]["home_wins"] / home_games if home_games > 0 else 0
@@ -615,15 +565,17 @@ def build_team_stats_embed(guild: discord.Guild, state: dict, team_id: str) -> d
         inline=False,
     )
 
-    # Injuries
     injuries = state["team_data"][team_id]["injuries"]
     if injuries:
-        injury_text = "\n".join([f"• {inj['name']} - {inj['status']}" for inj in injuries])
-        embed.add_field(name="🚑  Injuries", value=injury_text, inline=False)
+        injury_text = "\n".join([f"🚑 **{inj['name']}** - {inj['status']}" for inj in injuries[:5]])
+        embed.add_field(name="Injuries", value=injury_text, inline=False)
 
     embed.timestamp = datetime.utcnow()
     return embed
 
+# ═══════════════════════════════════════════════════════════════════════════
+# ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  MAIN COG  ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+# ═══════════════════════════════════════════════════════════════════════════
 
 class VBL(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -636,21 +588,18 @@ class VBL(commands.Cog):
         default_permissions=discord.Permissions(administrator=True),
     )
 
-    # SUBGROUP: Advanced Analytics
     analytics_group = app_commands.Group(
         name="analytics",
         description="Advanced team and league analytics",
         parent=vbl_group,
     )
 
-    # SUBGROUP: Team Management
     team_group = app_commands.Group(
         name="team",
         description="Team management and data",
         parent=vbl_group,
     )
 
-    # SUBGROUP: Playoffs
     playoff_group = app_commands.Group(
         name="playoff",
         description="Playoff management",
@@ -738,9 +687,9 @@ class VBL(commands.Cog):
         self.state["results_message_ids"][week] = new_message.id
         save_state(self.state)
 
-    # ============================================================================
-    # SCHEDULE & RESULTS COMMANDS
-    # ============================================================================
+    # ════════════════════════════════════════════════════════════════════════
+    # SCHEDULE COMMANDS
+    # ════════════════════════════════════════════════════════════════════════
 
     @app_commands.checks.has_permissions(administrator=True)
     @vbl_group.command(name="post", description="Post the weekly schedule and notify all teams")
@@ -752,7 +701,7 @@ class VBL(commands.Cog):
         team_ids = list(self.state["teams"].keys())
         if len(team_ids) < 2:
             await interaction.followup.send(
-                f"Only {len(team_ids)} team(s) registered, boss man — add more with `/vbl addteam` before posting a schedule."
+                f"Only {len(team_ids)} team(s) registered, boss man — add more with `/vbl team add` before posting a schedule."
             )
             return
 
@@ -912,12 +861,16 @@ class VBL(commands.Cog):
 
         await interaction.followup.send(f"✅ Week {week} matchups rerolled and reposted. {len(pinged_roles)} teams re-pinged.")
 
+    # ════════════════════════════════════════════════════════════════════════
+    # RESULTS COMMANDS
+    # ════════════════════════════════════════════════════════════════════════
+
     @app_commands.checks.has_permissions(administrator=True)
     @vbl_group.command(name="result", description="Report a match result and update standings")
     @app_commands.describe(
         winner="Name of the winning team (e.g. 'Boston Celtics' or 'okc')",
         loser="Name of the losing team (e.g. 'Atlanta Hawks' or 'mia')",
-        score="Final score, e.g. '102-98' (required — used for point differential)",
+        score="Final score, e.g. '102-98'",
     )
     async def result(self, interaction: discord.Interaction, winner: str, loser: str, score: str):
         await interaction.response.defer(thinking=True)
@@ -987,10 +940,6 @@ class VBL(commands.Cog):
                 f"❌ Something broke logging that result, boss man: `{type(e).__name__}: {e}`"
             )
 
-    # ============================================================================
-    # NEW FEATURE #1: REMOVE RESULT
-    # ============================================================================
-
     @app_commands.checks.has_permissions(administrator=True)
     @vbl_group.command(name="removeresult", description="Remove the last result or undo a specific game")
     @app_commands.describe(
@@ -1010,7 +959,6 @@ class VBL(commands.Cog):
             await interaction.followup.send("❌ No results in the current week, boss man.")
             return
 
-        # Remove last result or specific one
         if game_number is None:
             result_to_remove = results.pop()
         else:
@@ -1019,7 +967,6 @@ class VBL(commands.Cog):
                 return
             result_to_remove = results.pop(game_number - 1)
 
-        # Undo the result
         if undo_result(self.state, result_to_remove):
             save_state(self.state)
             guild = interaction.guild
@@ -1037,9 +984,9 @@ class VBL(commands.Cog):
         else:
             await interaction.followup.send("❌ Failed to undo result, boss man — check the data.")
 
-    # ============================================================================
-    # NEW FEATURE #2: TEAM MANAGEMENT (Injuries, Trades)
-    # ============================================================================
+    # ════════════════════════════════════════════════════════════════════════
+    # TEAM MANAGEMENT COMMANDS
+    # ════════════════════════════════════════════════════════════════════════
 
     @app_commands.checks.has_permissions(administrator=True)
     @team_group.command(name="addinjury", description="Report a player injury for a team")
@@ -1121,9 +1068,9 @@ class VBL(commands.Cog):
             f"✅ Trade recorded: **{team_name(self.state, team_a_id)}** <-> **{team_name(self.state, team_b_id)}**: {description}"
         )
 
-    # ============================================================================
-    # NEW FEATURE #3: AWARDS SYSTEM
-    # ============================================================================
+    # ════════════════════════════════════════════════════════════════════════
+    # AWARDS SYSTEM
+    # ════════════════════════════════════════════════════════════════════════
 
     @app_commands.checks.has_permissions(administrator=True)
     @vbl_group.command(name="giveaward", description="Give an award to a team")
@@ -1143,7 +1090,7 @@ class VBL(commands.Cog):
             await interaction.response.send_message(f"❌ Couldn't find team `{team}`, boss man.")
             return
 
-        award_text = award.name.split(" - ")[0]  # Get "MVP", "DPOY", etc.
+        award_text = award.name.split(" - ")[0]
         self.state["team_data"][team_id]["awards"].append({
             "award": award_text,
             "date": datetime.utcnow().isoformat(),
@@ -1157,7 +1104,7 @@ class VBL(commands.Cog):
 
     @vbl_group.command(name="awards", description="View all awards given out")
     async def awards(self, interaction: discord.Interaction):
-        embed = discord.Embed(title="🏆  VBL Awards", color=EMBED_COLOR_SUCCESS)
+        embed = discord.Embed(title="🏆  VBL Awards", color=EMBED_COLOR_AWARD)
 
         award_map = {}
         for team_id, data in self.state["team_data"].items():
@@ -1174,9 +1121,9 @@ class VBL(commands.Cog):
 
         await interaction.response.send_message(embed=embed)
 
-    # ============================================================================
-    # NEW FEATURE #4: PLAYOFFS SYSTEM
-    # ============================================================================
+    # ════════════════════════════════════════════════════════════════════════
+    # PLAYOFFS SYSTEM
+    # ════════════════════════════════════════════════════════════════════════
 
     @app_commands.checks.has_permissions(administrator=True)
     @playoff_group.command(name="start", description="Initialize the playoff bracket")
@@ -1199,7 +1146,6 @@ class VBL(commands.Cog):
             "started_week": self.state["current_week"],
         }
 
-        # Seed bracket with top teams from each conference
         east_teams = ranked_team_ids(self.state, conference_pool(self.state, "EAST"))[:2]
         west_teams = ranked_team_ids(self.state, conference_pool(self.state, "WEST"))[:2]
 
@@ -1226,9 +1172,9 @@ class VBL(commands.Cog):
 
         await interaction.response.send_message(embed=embed)
 
-    # ============================================================================
-    # NEW FEATURE #5: ADVANCED ANALYTICS
-    # ============================================================================
+    # ════════════════════════════════════════════════════════════════════════
+    # ANALYTICS COMMANDS
+    # ════════════════════════════════════════════════════════════════════════
 
     @analytics_group.command(name="league", description="View league-wide statistics")
     async def league_analytics(self, interaction: discord.Interaction):
@@ -1240,12 +1186,10 @@ class VBL(commands.Cog):
             await interaction.response.send_message(embed=embed)
             return
 
-        # Aggregate stats
         total_games = sum(r["wins"] for r in teams.values())
         total_points = sum(r["points_for"] for r in teams.values())
         avg_ppg = total_points / (total_games * 2) if total_games > 0 else 0
 
-        # Find leaders
         highest_ppg = max((ppg(r), t) for t, r in teams.items())
         lowest_ppg_allowed = min((ppg_allowed(r), t) for t, r in teams.items())
         best_record = max((r["wins"], t) for t, r in teams.items())
@@ -1281,9 +1225,9 @@ class VBL(commands.Cog):
 
         await interaction.response.send_message(embed=embed)
 
-    # ============================================================================
-    # TEAM MANAGEMENT COMMANDS
-    # ============================================================================
+    # ════════════════════════════════════════════════════════════════════════
+    # TEAM CRUD COMMANDS
+    # ════════════════════════════════════════════════════════════════════════
 
     @app_commands.checks.has_permissions(administrator=True)
     @vbl_group.command(name="addteam", description="Add a new team to the league")
@@ -1359,7 +1303,6 @@ class VBL(commands.Cog):
             f"✅ Removed **{removed_name}** from the league, boss man. Past results stay on the books."
         )
 
-    @app_commands.checks.has_permissions(administrator=True)
     @vbl_group.command(name="teams", description="List every team currently in the league")
     async def teams(self, interaction: discord.Interaction):
         guild = interaction.guild
@@ -1379,6 +1322,10 @@ class VBL(commands.Cog):
             embed.add_field(name=label, value="\n".join(lines), inline=False)
 
         await interaction.response.send_message(embed=embed)
+
+    # ════════════════════════════════════════════════════════════════════════
+    # UTILITY COMMANDS
+    # ════════════════════════════════════════════════════════════════════════
 
     @app_commands.checks.has_permissions(administrator=True)
     @vbl_group.command(name="resetstandings", description="Wipe all standings back to 0-0 — irreversible")
@@ -1455,7 +1402,6 @@ class VBL(commands.Cog):
         embed.add_field(name="Playoffs Enabled", value="✅ Yes" if self.state["playoffs_enabled"] else "❌ No", inline=True)
 
         await interaction.response.send_message(embed=embed)
-
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(VBL(bot))
